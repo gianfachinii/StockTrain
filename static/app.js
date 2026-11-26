@@ -24,7 +24,7 @@ const GRAPH_MARKERS = new Set(["brilliant", "great", "mistake", "miss", "blunder
 // "︎" força o símbolo em texto (sem isso o peão pode virar emoji em alguns sistemas)
 const GLYPH = { K: "♚︎", Q: "♛︎", R: "♜︎", B: "♝︎", N: "♞︎", P: "♟︎" };
 const PIECE_VALUE = { P: 1, N: 3, B: 3, R: 5, Q: 9 };
-const START_COUNT = { P: 8, N: 2, B: 2, R: 2, Q: 1 };
+
 
 const EXAMPLE_PGN = `[Event "Opera Game"]
 [Site "Paris FRA"]
@@ -44,6 +44,8 @@ let data = null;      // resposta da API
 let current = 0;      // lance atual (0 = posição inicial)
 let flipped = false;  // tabuleiro girado?
 let playTimer = null;
+let activeJob = null;
+let analysisId = null;
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
@@ -124,6 +126,8 @@ async function waitForJob(jobId) {
     const job = await resp.json().catch(() => ({}));
     if (!resp.ok) throw new Error(errorText(job));
     setProgress(job.done, job.total);
+    if (job.status === "queued") setStatus("Na fila de análise…");
+    if (job.status === "cancelled") return null;
     if (job.status === "done") return job.result;
     if (job.status === "error") throw new Error(job.error || "A análise falhou.");
   }
@@ -142,27 +146,40 @@ async function analyze() {
     const resp = await fetch("/api/analyze", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ pgn, depth: Number($("depth").value) }),
+      body: JSON.stringify({ pgn, depth: Number($("depth").value),
+        multipv: Number($("multipv").value), adaptive: $("adaptive").checked }),
     });
     const body = await resp.json().catch(() => ({}));
     if (!resp.ok) throw new Error(errorText(body));
-    const result = await waitForJob(body.job_id);
-    startViewer(result);
+    activeJob = body.job_id;
+    $("cancel").hidden = false;
+    const result = await waitForJob(activeJob);
+    if (result) startViewer(result, activeJob);
+    else {
+      $("progress").hidden = true;
+      setStatus("Análise cancelada.");
+    }
   } catch (erro) {
     setStatus("Erro: " + erro.message, true);
   } finally {
     $("analyze").disabled = false;
     $("example").disabled = false;
+    $("cancel").hidden = true;
+    $("cancel").disabled = false;
+    activeJob = null;
   }
 }
 
-function startViewer(result) {
+function startViewer(result, id) {
+  analysisId = id;
+  $("move-filter").value = "";
   stopPlay();
   data = result;
   current = 0;
   setStatus("");
   $("progress").hidden = true;
   $("input-panel").hidden = true;
+  $("library").hidden = true;
   $("viewer").hidden = false;
   $("new-analysis").hidden = false;
   renderReport();
@@ -175,6 +192,8 @@ function backToInput() {
   stopPlay();
   $("viewer").hidden = true;
   $("input-panel").hidden = false;
+  $("library").hidden = false;
+  loadHistory(true);
   $("new-analysis").hidden = true;
 }
 
@@ -231,7 +250,11 @@ function renderBoard(st) {
       const col = flipped ? 7 - c : c;
       const piece = grid[row][col];
 
-      const sq = document.createElement("div");
+      const sq = document.createElement("button");
+      sq.type = "button";
+      sq.dataset.square = String.fromCharCode(97 + col) + (8 - row);
+      sq.setAttribute("aria-label", sq.dataset.square + (piece ? " " + GLYPH[piece.toUpperCase()] : ""));
+      sq.addEventListener("click", () => selectSquare(sq.dataset.square));
       sq.className = "sq " + ((row + col) % 2 === 0 ? "light" : "dark");
       if (from && from.row === row && from.col === col) sq.classList.add("from");
       if (to && to.row === row && to.col === col) {
@@ -291,7 +314,7 @@ function renderArrow(st) {
   const tip = { x: b.x - ux * 0.08, y: b.y - uy * 0.08 };
   const base = { x: tip.x - ux * head, y: tip.y - uy * head };
   const px = -uy, py = ux;
-  const color = "#81b64c";
+  const color = "#68d6c4";
   svg.innerHTML =
     `<g opacity="0.88" fill="${color}" stroke="${color}">` +
     `<line x1="${(a.x + ux * 0.12).toFixed(3)}" y1="${(a.y + uy * 0.12).toFixed(3)}" ` +
@@ -305,29 +328,23 @@ function renderArrow(st) {
 // Jogadores (nome, peças capturadas, vantagem de material)
 // ============================================================
 function materialInfo(fen) {
-  const count = { w: { P: 0, N: 0, B: 0, R: 0, Q: 0 }, b: { P: 0, N: 0, B: 0, R: 0, Q: 0 } };
   let diff = 0;
   for (const ch of fen.split(" ")[0]) {
     const up = ch.toUpperCase();
     if (!(up in PIECE_VALUE) || !/[a-zA-Z]/.test(ch)) continue;
     const side = ch === up ? "w" : "b";
-    count[side][up]++;
     diff += (side === "w" ? 1 : -1) * PIECE_VALUE[up];
   }
-  return { count, diff };
+  return diff;
 }
 
-function playerBarHtml(side, fen) {  // side: "w" | "b"
+function playerBarHtml(side, st) {  // side: "w" | "b"
   const h = data.headers;
   const name = side === "w" ? h.White : h.Black;
   const elo = side === "w" ? h.WhiteElo : h.BlackElo;
-  const { count, diff } = materialInfo(fen);
-  const enemy = side === "w" ? "b" : "w";
-  let captured = "";
-  for (const t of ["Q", "R", "B", "N", "P"]) {
-    const missing = Math.max(0, START_COUNT[t] - count[enemy][t]);
-    captured += GLYPH[t].repeat(missing);
-  }
+  const diff = materialInfo(st.fen);
+  const pieces = st.captured?.[side === "w" ? "white" : "black"] || [];
+  const captured = ["Q", "R", "B", "N", "P"].flatMap(type => pieces.filter(p => p === type)).map(p => GLYPH[p]).join("");
   const adv = side === "w" ? diff : -diff;
   return `<div class="pname"><span class="swatch ${side}"></span>` +
          `<span class="n">${esc(name || "?")}</span>` +
@@ -338,8 +355,8 @@ function playerBarHtml(side, fen) {  // side: "w" | "b"
 function renderPlayers(st) {
   const top = flipped ? "w" : "b";
   const bottom = flipped ? "b" : "w";
-  $("player-top").innerHTML = playerBarHtml(top, st.fen);
-  $("player-bottom").innerHTML = playerBarHtml(bottom, st.fen);
+  $("player-top").innerHTML = playerBarHtml(top, st);
+  $("player-bottom").innerHTML = playerBarHtml(bottom, st);
 }
 
 // ============================================================
@@ -393,19 +410,30 @@ function renderCoach(ply) {
   const m = data.moves[ply - 1];
   const L = LABELS[m.label];
   const prev = ply === 1 ? data.start_eval.eval_text : data.moves[ply - 2].eval_text;
-  const sub = m.label === "book" ? (openingAt(ply) ? esc(openingAt(ply)) : "") : esc(L.sub);
+  let sub = L.sub;
+  if (m.label === "book") sub = openingAt(ply) || "Posição encontrada no livro local.";
+  if (m.missed_mate) sub = "O lance deixou escapar a sequência de mate.";
 
   let meta = `<div>Avaliação: <b>${esc(prev)}</b> → <b>${esc(m.eval_text)}</b></div>`;
   if (m.loss >= 2) meta += `<div>Perdeu <b>${m.loss}</b> pontos de chance de vitória</div>`;
+  if (m.missed_mate) meta += "<div>A melhor variante mantinha um mate forçado.</div>";
+  if (m.forced_move) meta += "<div>Havia apenas um lance legal.</div>";
+  else if (m.only_move) meta += "<div>A segunda variante teve avaliação bem inferior.</div>";
+  if (m.sacrifice) meta += `<div>A resposta do Stockfish aceita uma perda líquida de ${m.sacrifice} em material.</div>`;
+  if (m.patterns?.length) meta += `<div>No lance jogado: ${m.patterns.map(esc).join(", ")}</div>`;
+  if (m.best_patterns?.length) meta += `<div>Na melhor variante: ${m.best_patterns.map(esc).join(", ")}</div>`;
   if (m.best_san) {
     const linha = (m.best_line || []).length ? ` · linha: ${m.best_line.map(esc).join(" ")}` : "";
     meta += `<div>Melhor era <span class="sug">${esc(m.best_san)}</span>${linha}</div>`;
+    if (m.played_line?.length > 1 && m.loss >= 5) {
+      meta += `<div>Resposta ao lance jogado: ${m.played_line.slice(1, 5).map(esc).join(" ")}</div>`;
+    }
   }
 
   box.innerHTML =
     `<div class="coach-head"><div class="coach-icon">${badgeSvg(m.label)}</div><div>` +
     `<div class="coach-title">${esc(m.san)} <span style="color:${L.color}">${L.title}</span></div>` +
-    `<div class="coach-sub">${sub}</div></div></div><div class="coach-meta">${meta}</div>`;
+    `<div class="coach-sub">${esc(sub)}</div></div></div><div class="coach-meta">${meta}</div>`;
 }
 
 function moveButton(i) {
@@ -440,15 +468,20 @@ function renderMoves() {
       if (i + 1 < moves.length) li.append(moveButton(i + 1));
       i += 2;
     }
-    list.append(li);
+    if ($("move-filter").value) {
+      for (const button of li.querySelectorAll(".mv")) {
+        button.hidden = data.moves[Number(button.dataset.ply) - 1].label !== $("move-filter").value;
+      }
+    }
+    if (li.querySelector(".mv:not([hidden])")) list.append(li);
   }
 }
 
 // ---------- Gráfico de avaliação ----------
 const GRAPH_W = 600, GRAPH_H = 110;
 
-function graphX(ply) { return (ply / data.moves.length) * GRAPH_W; }
-function graphY(pct) { return GRAPH_H - (pct / 100) * GRAPH_H; }
+function graphX(ply) { return 7 + (ply / data.moves.length) * (GRAPH_W - 14); }
+function graphY(pct) { return GRAPH_H - 6 - (pct / 100) * (GRAPH_H - 12); }
 
 function renderGraph() {
   const pcts = [data.start_eval.white_win_pct, ...data.moves.map((m) => m.white_win_pct)];
@@ -462,6 +495,7 @@ function renderGraph() {
   $("graph").innerHTML =
     `<rect width="${GRAPH_W}" height="${GRAPH_H}" fill="#403d39"/>` +
     `<polygon points="0,${GRAPH_H} ${pts.join(" ")} ${GRAPH_W},${GRAPH_H}" fill="#f4f3f0"/>` +
+    `<polyline points="${pts.join(" ")}" fill="none" stroke="#168675" stroke-width="2"/>` +
     `<line x1="0" x2="${GRAPH_W}" y1="${GRAPH_H / 2}" y2="${GRAPH_H / 2}" stroke="#7d7a74" ` +
     `stroke-width="1" stroke-dasharray="4 4"/>${dots}<g id="graph-cursor"></g>`;
 }
@@ -476,7 +510,7 @@ function renderGraphCursor(ply) {
 
 function graphPlyFromEvent(e) {
   const rect = $("graph").getBoundingClientRect();
-  const frac = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+  const frac = Math.min(1, Math.max(0, ((e.clientX - rect.left) / rect.width * GRAPH_W - 7) / (GRAPH_W - 14)));
   return Math.round(frac * data.moves.length);
 }
 
@@ -498,7 +532,7 @@ function goTo(ply) {
   current = Math.max(0, Math.min(data.moves.length, ply));
   const st = stateAt(current);
   renderBoard(st);
-  renderArrow(st);
+  resetWorkspace();
   renderPlayers(st);
   renderEvalBar(st);
   renderCoach(current);
@@ -506,7 +540,12 @@ function goTo(ply) {
   renderGraphCursor(current);
 
   const list = $("moves");
-  list.querySelectorAll(".mv").forEach((b) => b.classList.toggle("current", Number(b.dataset.ply) === current));
+  list.querySelectorAll(".mv").forEach(button => {
+    const active = Number(button.dataset.ply) === current;
+    button.classList.toggle("current", active);
+    if (active) button.setAttribute("aria-current", "step");
+    else button.removeAttribute("aria-current");
+  });
   const active = list.querySelector(".mv.current");
   if (active) {  // rola só a lista de lances, sem mexer na página
     const top = active.offsetTop - list.offsetTop;
@@ -545,7 +584,7 @@ $("next").addEventListener("click", () => { stopPlay(); goTo(current + 1); });
 $("last").addEventListener("click", () => { stopPlay(); goTo(data ? data.moves.length : 0); });
 $("play").addEventListener("click", togglePlay);
 $("flip").addEventListener("click", () => { flipped = !flipped; goTo(current); });
-$("show-arrow").addEventListener("change", () => renderArrow(stateAt(current)));
+$("show-arrow").addEventListener("change", renderPositionArrow);
 
 let dragging = false;
 $("graph").addEventListener("pointerdown", (e) => {

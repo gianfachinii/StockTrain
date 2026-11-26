@@ -56,7 +56,7 @@ MISS_MAX_WIN_AFTER = 70.0
 
 def win_percent(cp: float) -> float:
     """Converte centipeões (visão de quem joga) em chance de vitória, de 0 a 100."""
-    return 50 + 50 * (2 / (1 + math.exp(-0.00368208 * cp)) - 1)
+    return 50 + 50 * (2 / (1 + math.exp(-0.00368208 * max(-10000, min(10000, cp)))) - 1)
 
 
 def move_accuracy(loss: float) -> float:
@@ -96,8 +96,11 @@ def is_brilliant(*, loss: float, sacrifice: float, win_before: float,
 def classify_move(*, loss: float, played_best: bool, in_book: bool = False,
                   brilliant: bool = False, great: bool = False,
                   prev_opponent_label: str | None = None,
-                  win_after: float = 50.0) -> str:
+                  win_after: float = 50.0, win_best: float = 100.0,
+                  missed_mate: bool = False) -> str:
     """Escolhe a classificação final de um lance (a ordem das regras importa)."""
+    if missed_mate:
+        return MISS
     if in_book:
         return BOOK
     if brilliant:
@@ -113,7 +116,7 @@ def classify_move(*, loss: float, played_best: bool, in_book: bool = False,
     if loss >= MISTAKE_MAX:
         return BLUNDER
     # chance perdida: o adversário errou e você deixou a vantagem escapar
-    if (prev_opponent_label in (MISTAKE, BLUNDER)
+    if (prev_opponent_label in (MISTAKE, MISS, BLUNDER) and win_best >= 70
             and loss >= MISS_MIN_LOSS and win_after < MISS_MAX_WIN_AFTER):
         return MISS
     if loss < INACCURACY_MAX:
@@ -126,7 +129,8 @@ def _stdev(values: list[float]) -> float:
     return math.sqrt(sum((v - mean) ** 2 for v in values) / len(values))
 
 
-def game_accuracy(white_win_pcts: list[float], first_color: str = "white") -> dict:
+def game_accuracy(white_win_pcts: list[float], first_color: str = "white", *,
+                  losses: list[float] | None = None) -> dict:
     """Precisão de cada jogador na partida (método do Lichess).
 
     `white_win_pcts` tem n+1 valores: a posição inicial e a posição depois de
@@ -150,7 +154,7 @@ def game_accuracy(white_win_pcts: list[float], first_color: str = "white") -> di
         before, after = pcts[i], pcts[i + 1]
         if color == "black":
             before, after = 100 - before, 100 - after
-        accs[color].append((move_accuracy(before - after), weights[i]))
+        accs[color].append((move_accuracy(losses[i] if losses is not None else before - after), weights[i]))
 
     result = {}
     for color, pares in accs.items():

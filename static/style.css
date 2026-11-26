@@ -236,3 +236,34 @@ table.counts thead td { color: var(--muted); font-size: 0.78rem; text-transform:
   .controls .btn.icon.wide { padding: 8px 10px; }
   .acc-row { grid-template-columns: 1fr; }
 }
+
+/* StockTrain */
+:root {
+  --sq-light: #d9e5dc;
+  --sq-dark: #4d7774;
+}
+.topbar { border-bottom: 1px solid #3d5e5b; }
+.brand-icon { color: #68d6c4; }
+#input-panel, #library { max-width: 900px; margin: 0 auto 1rem; }
+#library h2:not(:first-child) { margin-top: 1.5rem; }
+#library input, #library select, #move-filter, #promotion {
+  color: #f1f6f4; background: #263431; border: 1px solid #56736c;
+  padding: .45rem .6rem; border-radius: .35rem; max-width: 100%;
+}
+.result-list, #variants ol, .accuracy-series { padding-left: 1.25rem; }
+.result-list li, #variants li { margin-bottom: .35rem; }
+.line { text-align: left; overflow-wrap: anywhere; max-width: 100%; }
+.sq { border: none; padding: 0; cursor: pointer; min-width: 0; min-height: 0; }
+.sq:focus-visible { outline: 3px solid #fcdf7c; outline-offset: -3px; z-index: 4; }
+.sq.selected { box-shadow: inset 0 0 0 4px #f4ce60; }
+.sq.legal::after {
+  content: ""; position: absolute; width: 28%; aspect-ratio: 1;
+  border-radius: 50%; background: #184646aa; pointer-events: none;
+}
+#board-status { min-height: 1.5em; margin: .35rem 0; }
+.accuracy-series span { display: inline-block; min-width: 10rem; }
+@media (max-width: 480px) {
+  #library .field { width: 100%; }
+  #library input { width: 100%; }
+  #board-status { font-size: .9rem; }
+}

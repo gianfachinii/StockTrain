@@ -1,369 +1,288 @@
-"""Núcleo da análise: lê um PGN e avalia cada lance com o Stockfish.
-
-Passo a passo:
-1. Percorre a partida lance a lance (python-chess) e guarda cada posição.
-2. Pede ao Stockfish a avaliação de cada posição (as 2 melhores linhas).
-3. Compara a avaliação ANTES e DEPOIS de cada lance: a queda na chance de
-   vitória de quem jogou diz o quão ruim foi o lance.
-4. Detecta sacrifícios (para "Brilhante"), lances únicos (para "Ótimo") e lances
-   de teoria (livro de aberturas).
-5. As regras de classificação ficam em classify.py.
-"""
+"""Leitura de PGN, avaliação de posições e classificação de lances."""
 
 from __future__ import annotations
 
 import io
-import os
-import shutil
+import re
 from dataclasses import dataclass, field
-from typing import Callable, Optional
+from threading import Event
+from typing import Callable, TypedDict
 
 import chess
 import chess.engine
 import chess.pgn
 
 from . import classify as cl
+from .engine import AnalysisError, Cancelled, EngineSettings, search
 from .openings import load_book, opening_from_headers
+from .tactics import patterns, sacrifice
 
-MATE_SCORE = 10000   # valor (em centipeões) usado para representar "mate"
-MAX_PLIES = 400      # limite de lances por partida, para não travar o servidor
-MULTIPV = 2          # quantas linhas o Stockfish calcula (precisamos da 2ª p/ "Ótimo")
-PV_PLIES = 5         # quantos lances da linha sugerida mostramos
-
-# Cabeçalhos do PGN que a tela usa
+MATE_SCORE = 10000
+MAX_PLIES = 400
+PV_PLIES = 8
 HEADER_KEYS = ("White", "Black", "WhiteElo", "BlackElo", "Result", "Date",
                "Event", "TimeControl", "Termination", "ECO")
 
-ProgressCallback = Callable[[int, int], None]
+
+PGN_TOKEN = re.compile(
+    r'^\[[A-Za-z0-9_]+\s+"(?:\\.|[^"\\])*"\s*\][ \t]*$|^%[^\n]*|;[^\n]*|\{[^}]*\}'
+    r'|\s+|\d+\.{1,3}|1/2-1/2|1-0|0-1|\*|[()]|\$\d+|[!?+#]+|e\.p\.'
+    r'|(?:O-O(?:-O)?|0-0(?:-0)?|[NBKRQP]?[a-h]?[1-8]?[-x]?[a-h][1-8](?:=?[NBRQnbrq])?)',
+    re.MULTILINE,
+)
 
 
-class AnalysisError(Exception):
-    """Erro "esperado" (PGN inválido, engine não encontrada...).
-
-    A API converte isso em uma resposta HTTP 400 com a mensagem.
-    """
-
-
-# ---------------------------------------------------------------------------
-# Material e troca de peças (SEE = static exchange evaluation)
-# ---------------------------------------------------------------------------
-
-PIECE_VALUE = {
-    chess.PAWN: 1, chess.KNIGHT: 3, chess.BISHOP: 3,
-    chess.ROOK: 5, chess.QUEEN: 9, chess.KING: 0,
-}
-# Ordem para escolher quem captura primeiro: sempre a peça de menor valor.
-CAPTURE_ORDER = {
-    chess.PAWN: 1, chess.KNIGHT: 2, chess.BISHOP: 3,
-    chess.ROOK: 4, chess.QUEEN: 5, chess.KING: 6,
-}
-
-
-def _see(board: chess.Board, square: int, by_color: bool) -> int:
-    """Quanto material `by_color` ganha, no máximo, capturando na casa `square`.
-
-    Simula a sequência de capturas e recapturas naquela casa, sempre com a peça
-    de menor valor, e cada lado para quando não compensa continuar.
-    Retorna 0 se não há captura vantajosa.
-    """
-    target = board.piece_at(square)
-    if target is None or target.color == by_color:
-        return 0
-    attackers = board.attackers(by_color, square)
-    if not attackers:
-        return 0
-
-    from_square = min(attackers, key=lambda s: CAPTURE_ORDER[board.piece_type_at(s)])
-    attacker = board.piece_at(from_square)
-
-    after = board.copy(stack=False)
-    after.remove_piece_at(from_square)
-    after.set_piece_at(square, attacker)
-
-    # O rei não pode capturar uma peça que continua protegida.
-    if attacker.piece_type == chess.KING and after.attackers(not by_color, square):
-        return 0
-
-    gain = PIECE_VALUE[target.piece_type] - _see(after, square, not by_color)
-    return max(0, gain)
-
-
-def _captured_value(board: chess.Board, move: chess.Move) -> int:
-    """Valor da peça capturada por `move` (calculado ANTES de jogar o lance)."""
-    if board.is_en_passant(move):
-        return PIECE_VALUE[chess.PAWN]
-    victim = board.piece_at(move.to_square)
-    return PIECE_VALUE[victim.piece_type] if victim else 0
-
-
-def _sacrifice_value(before: chess.Board, move: chess.Move, after: chess.Board) -> int:
-    """Material que o lance entrega de graça (0 se não houve sacrifício).
-
-    Olha as peças de quem jogou que ficaram ameaçadas DEPOIS do lance e que não
-    estavam ameaçadas antes. O valor é o que o adversário ganharia capturando
-    (já contando as recapturas) menos o que o próprio lance capturou.
-    """
-    if after.is_checkmate():
-        return 0
-    mover = before.turn
-    opponent = not mover
-    captured = _captured_value(before, move)
-
-    worst = 0
-    for square in chess.scan_forward(after.occupied_co[mover]):
-        piece = after.piece_at(square)
-        if piece is None or piece.piece_type == chess.KING:
+def _validate_tokens(pgn: str) -> None:
+    index = 0
+    nesting = 0
+    ended = False
+    while index < len(pgn):
+        match = PGN_TOKEN.match(pgn, index)
+        if match is None:
+            raise AnalysisError("PGN contém um símbolo de lance inválido.")
+        token = match[0]
+        index = match.end()
+        if token.isspace() or token.startswith(("{", ";", "%")):
             continue
-        loss_after = _see(after, square, opponent)
-        if loss_after <= 0:
-            continue
-        if square == move.to_square:
-            exposed = loss_after  # a peça que se mexeu: não estava ali antes
-        else:
-            exposed = loss_after - _see(before, square, opponent)
-        worst = max(worst, exposed)
-    return max(0, worst - captured)
+        if ended:
+            raise AnalysisError("Envie apenas uma partida por análise.")
+        if token == "(":
+            nesting += 1
+        elif token == ")":
+            nesting -= 1
+            if nesting < 0:
+                raise AnalysisError("PGN contém uma variante inválida.")
+        elif not nesting and token in {"1-0", "0-1", "1/2-1/2", "*"}:
+            ended = True
+    if nesting:
+        raise AnalysisError("PGN contém uma variante não fechada.")
 
 
-# ---------------------------------------------------------------------------
-# Engine
-# ---------------------------------------------------------------------------
+def read_game(pgn_text: str) -> tuple[chess.pgn.Game, list[chess.Move]]:
+    if len(pgn_text) > 200_000:
+        raise AnalysisError("PGN excede o tamanho máximo.")
+    pgn_text = pgn_text.lstrip("\ufeff").replace("\r\n", "\n").strip()
+    _validate_tokens(pgn_text)
+    stream = io.StringIO(pgn_text)
+    try:
+        game = chess.pgn.read_game(stream)
+        if game is None or game.errors:
+            raise AnalysisError("PGN inválido. Confira os cabeçalhos e a notação dos lances.")
+    except (ValueError, IndexError) as exc:
+        raise AnalysisError("PGN inválido.") from exc
+    if stream.read().strip():
+        raise AnalysisError("Envie apenas uma partida por análise.")
+    board = game.board()
+    if type(board) is not chess.Board or board.chess960 or not board.is_valid():
+        raise AnalysisError("A posição inicial precisa ser válida no xadrez padrão.")
+    moves = list(game.mainline_moves())
+    if any(not move for move in moves):
+        raise AnalysisError("PGN contém lance nulo.")
+    if not 1 <= len(moves) <= MAX_PLIES:
+        raise AnalysisError(f"O PGN precisa conter de 1 a {MAX_PLIES} meios-lances.")
+    return game, moves
+
+
+def count_plies(pgn_text: str) -> int:
+    return len(read_game(pgn_text)[1])
+
+
+class Variation(TypedDict):
+    uci: list[str]
+    san: str
+    moves: list[str]
+
 
 @dataclass
 class Evaluation:
-    """Avaliação de UMA posição, sempre do ponto de vista das brancas."""
-
-    cp: int                           # centipeões (positivo = brancas melhor)
-    mate: Optional[int]               # lances até o mate (positivo = brancas dão mate)
-    best_uci: Optional[str] = None    # melhor lance da engine (ex.: "e2e4")
-    best_san: Optional[str] = None    # o mesmo lance em notação normal (ex.: "e4")
-    pv_san: list[str] = field(default_factory=list)  # linha sugerida pela engine
-    second_cp: Optional[int] = None   # avaliação da 2ª melhor linha (p/ "Ótimo")
-    drawn: bool = False               # partida terminou empatada nesta posição
+    cp: int
+    mate: int | None
+    variants: list[Variation] = field(default_factory=list)
+    depth: int = 0
+    drawn: bool = False
 
     @property
     def white_win_pct(self) -> float:
+        if self.mate is not None:
+            return 100.0 if self.cp > 0 else 0.0
         return cl.win_percent(self.cp)
 
     @property
     def text(self) -> str:
         if self.drawn:
             return "½-½"
+        if self.mate == 0:
+            return "1-0" if self.cp > 0 else "0-1"
         if self.mate is not None:
-            if self.mate == 0:  # xeque-mate já aconteceu no tabuleiro
-                return "1-0" if self.cp > 0 else "0-1"
             return f"M{self.mate}" if self.mate > 0 else f"-M{abs(self.mate)}"
         return f"{self.cp / 100:+.2f}"
 
 
-def _pv_to_san(board: chess.Board, pv: list[chess.Move], limit: int) -> list[str]:
-    temp = board.copy(stack=False)
-    out: list[str] = []
-    for move in pv[:limit]:
-        out.append(temp.san(move))
-        temp.push(move)
-    return out
+def _evaluate(engine: chess.engine.SimpleEngine, board: chess.Board, depth: int,
+              multipv: int, cancel: Event | None,
+              root_moves: list[chess.Move] | None = None) -> list[Evaluation]:
+    outcome = board.outcome()
+    if outcome:
+        if outcome.winner is None:
+            return [Evaluation(0, None, drawn=True)]
+        return [Evaluation(MATE_SCORE if outcome.winner else -MATE_SCORE, 0)]
+    infos = search(engine, board, depth, multipv, cancel, root_moves)
+    if not infos:
+        raise AnalysisError("O Stockfish não retornou uma variante válida.")
+    evaluations = []
+    for info in infos:
+        score = info["score"].white()
+        pv = info["pv"][:PV_PLIES]
+        san = board.variation_san(pv)
+        evaluations.append(Evaluation(
+            score.score(mate_score=MATE_SCORE), score.mate(),
+            [{"uci": [move.uci() for move in pv], "san": san,
+              "moves": _san_moves(board, pv)}],
+            info.get("depth", 0),
+        ))
+    return evaluations
 
 
-def _evaluate(engine: chess.engine.SimpleEngine, board: chess.Board,
-              limit: chess.engine.Limit) -> Evaluation:
-    """Pede à engine a avaliação da posição atual do tabuleiro."""
-    if board.is_game_over():
-        outcome = board.outcome()
-        if outcome is None or outcome.winner is None:  # empate
-            return Evaluation(0, None, drawn=True)
-        cp = MATE_SCORE if outcome.winner == chess.WHITE else -MATE_SCORE
-        return Evaluation(cp, 0)
-
-    infos = engine.analyse(board, limit, multipv=MULTIPV)
-    if isinstance(infos, dict):
-        infos = [infos]
-    main = infos[0]
-    score = main["score"].white()  # sempre do ponto de vista das brancas
-    pv = list(main.get("pv") or [])
-    second_cp = None
-    if len(infos) > 1:
-        second_cp = infos[1]["score"].white().score(mate_score=MATE_SCORE)
-
-    return Evaluation(
-        cp=score.score(mate_score=MATE_SCORE),
-        mate=score.mate(),
-        best_uci=pv[0].uci() if pv else None,
-        best_san=board.san(pv[0]) if pv else None,
-        pv_san=_pv_to_san(board, pv, PV_PLIES),
-        second_cp=second_cp,
-    )
+def _san_moves(board: chess.Board, pv: list[chess.Move]) -> list[str]:
+    position = board.copy(stack=False)
+    moves = []
+    for move in pv:
+        moves.append(position.san(move))
+        position.push(move)
+    return moves
 
 
-def _open_engine(engine_path: Optional[str]) -> chess.engine.SimpleEngine:
-    path = engine_path or os.environ.get("STOCKFISH_PATH") or shutil.which("stockfish")
-    if not path:
-        raise AnalysisError(
-            "Stockfish não encontrado. Instale-o ou defina a variável STOCKFISH_PATH."
-        )
-    try:
-        engine = chess.engine.SimpleEngine.popen_uci(path)
-    except (OSError, chess.engine.EngineError) as erro:
-        raise AnalysisError(f"Não consegui iniciar o Stockfish em '{path}': {erro}")
-
-    # Usa mais de um núcleo do processador, se a engine aceitar essas opções.
-    try:
-        engine.configure({"Threads": max(1, min(4, os.cpu_count() or 1)), "Hash": 128})
-    except (chess.engine.EngineError, chess.engine.EngineTerminatedError):
-        pass
-    return engine
+def _win(evaluation: Evaluation, turn: chess.Color) -> float:
+    return evaluation.white_win_pct if turn else 100 - evaluation.white_win_pct
 
 
-# ---------------------------------------------------------------------------
-# Leitura do PGN
-# ---------------------------------------------------------------------------
-
-def read_game(pgn_text: str) -> tuple[chess.pgn.Game, list[chess.Move]]:
-    """Lê o PGN e devolve a partida e a lista de lances da linha principal."""
-    game = chess.pgn.read_game(io.StringIO(pgn_text))
-    if game is None:
-        raise AnalysisError("Não consegui ler esse PGN.")
-    moves = list(game.mainline_moves())
-    if not moves:
-        raise AnalysisError("Essa partida não tem nenhum lance (ou o PGN está inválido).")
-    if len(moves) > MAX_PLIES:
-        raise AnalysisError(f"Partida muito longa (máximo de {MAX_PLIES} lances).")
-    return game, moves
+def _played_line(engine: chess.engine.SimpleEngine, board: chess.Board, move: chess.Move,
+                 lines: list[Evaluation], cancel: Event | None) -> Evaluation:
+    for line in lines:
+        if line.variants[0]["uci"][0] == move.uci():
+            return line
+    return _evaluate(engine, board, lines[0].depth, 1, cancel, [move])[0]
 
 
-def count_plies(pgn_text: str) -> int:
-    """Quantos lances (de cada lado, somados) a partida tem. Valida o PGN."""
-    return len(read_game(pgn_text)[1])
+def _position(engine: chess.engine.SimpleEngine, board: chess.Board, move: chess.Move,
+              depth: int, multipv: int, adaptive: bool,
+              cancel: Event | None) -> tuple[list[Evaluation], Evaluation, int]:
+    legal = board.legal_moves.count()
+    target = max(6, depth - 2) if adaptive and (board.is_check() or legal <= 3) else depth
+    count = min(legal, max(2, multipv))
+    lines = _evaluate(engine, board, target, count, cancel)
+    played = _played_line(engine, board, move, lines, cancel)
+    win = _win(lines[0], board.turn)
+    loss = win - _win(played, board.turn)
+    gap = win - _win(lines[1], board.turn) if len(lines) > 1 else 0
+    offer = sacrifice(board, move, next(iter(played.variants[0]["uci"][1:2]), None))
+    critical = loss >= 5 or gap >= 8 or lines[0].mate is not None or offer >= 2
+    if adaptive and critical:
+        target = depth + 3
+        lines = _evaluate(engine, board, target, count, cancel)
+        played = _played_line(engine, board, move, lines, cancel)
+        offer = sacrifice(board, move, next(iter(played.variants[0]["uci"][1:2]), None))
+    return lines, played, offer
 
 
-def _safe_book() -> dict:
-    try:
-        return load_book()
-    except Exception:  # o livro é um extra: se falhar, segue sem teoria
-        return {}
-
-
-# ---------------------------------------------------------------------------
-# Análise completa
-# ---------------------------------------------------------------------------
-
-def analyze_pgn(pgn_text: str, depth: int = 14, engine_path: Optional[str] = None,
-                progress: Optional[ProgressCallback] = None) -> dict:
-    """Analisa uma partida inteira e devolve um dicionário pronto para virar JSON."""
+def analyze_pgn(pgn_text: str, depth: int = 14, engine_path: str | None = None,
+                progress: Callable[[int, int], None] | None = None, *,
+                multipv: int = 2, adaptive: bool = True, cancel: Event | None = None,
+                settings: EngineSettings | None = None) -> dict:
     game, moves = read_game(pgn_text)
-    total = len(moves) + 1  # uma avaliação por posição (inicial + depois de cada lance)
-
-    def report(done: int) -> None:
-        if progress:
-            progress(done, total)
-
-    limit = chess.engine.Limit(depth=depth)
     board = game.board()
     start_fen = board.fen()
-    first_color = "white" if board.turn == chess.WHITE else "black"
-    book = _safe_book()
+    first_color = "white" if board.turn else "black"
+    book = load_book()
     in_book = True
-
-    played: list[dict] = []        # dados de cada lance jogado
-    evals: list[Evaluation] = []   # evals[i] = posição ANTES do lance i; o último = posição final
-
-    with _open_engine(engine_path) as engine:
-        evals.append(_evaluate(engine, board, limit))
-        report(1)
-        for idx, move in enumerate(moves):
-            before_board = board.copy(stack=False)
-            color = "white" if board.turn == chess.WHITE else "black"
-            number = board.fullmove_number
-            san = board.san(move)  # precisa ser calculado ANTES de jogar o lance
-            board.push(move)
-
-            key = board.epd()
-            in_book = in_book and key in book  # só é teoria enquanto não sair do livro
-            played.append({
-                "color": color, "number": number, "san": san,
-                "uci": move.uci(), "fen": board.fen(),
-                "book": in_book,
-                "opening": book.get(key) if in_book else None,
-                "sacrifice": 0 if in_book else _sacrifice_value(before_board, move, board),
-            })
-            evals.append(_evaluate(engine, board, limit))
-            report(idx + 2)
-
-    # --- Compara "antes" e "depois" de cada lance ---
-    counts = {c: {nome: 0 for nome in cl.LABEL_ORDER} for c in ("white", "black")}
-    last_label = {"white": None, "black": None}
+    previous_label = None
     result_moves = []
+    captured: dict[str, list[str]] = {"white": [], "black": []}
+    losses = []
+    evaluations = []
+    counts = {c: dict.fromkeys(cl.LABEL_ORDER, 0) for c in ("white", "black")}
+    with (settings or EngineSettings.from_environment(engine_path)).open() as engine:
+        for i, move in enumerate(moves, 1):
+            if cancel and cancel.is_set():
+                raise Cancelled()
+            if board.is_game_over():
+                raise AnalysisError("O PGN contém lances depois do fim da partida.")
+            lines, played, offer = _position(engine, board, move, depth, multipv, adaptive, cancel)
+            best = lines[0]
+            evaluations.append(best)
+            variation = best.variants[0]
+            turn = board.turn
+            color = "white" if turn else "black"
+            number = board.fullmove_number
+            san = board.san(move)
+            best_move = board.parse_uci(variation["uci"][0])
+            best_san = board.san(best_move)
+            win_before, win_after = _win(best, turn), _win(played, turn)
+            loss = max(0.0, win_before - win_after)
+            losses.append(loss)
+            played_best = move == best_move
+            second = _win(lines[1], turn) if len(lines) > 1 else None
+            gap = win_before - second if second is not None else 0
+            forced = board.legal_moves.count() == 1
+            only_move = cl.is_great(played_best=True, win_best=win_before, win_second=second)
+            only_move |= second is not None and win_before == 100 and win_before - second >= cl.GREAT_GAP
+            exercise_moves = [
+                line.variants[0]["uci"][0] for line in lines
+                if win_before - _win(line, turn) <= 2
+                and (best.mate is None or win_before != 100 or _win(line, turn) == 100)
+            ]
+            missed_mate = best.mate is not None and win_before == 100 and win_after < 100
+            confirmed = min(best.depth, played.depth) >= 10
+            best_patterns = patterns(board, best_move, variation["uci"][1:]) if not played_best else []
+            played_patterns = patterns(board, move, played.variants[0]["uci"][1:])
+            victim = chess.PAWN if board.is_en_passant(move) else board.piece_type_at(move.to_square)
+            if victim and board.is_capture(move):
+                captured[color].append(chess.piece_symbol(victim).upper())
+            board.push(move)
+            opening = book.get(board.epd())
+            in_book = in_book and board.epd() in book
+            label = cl.classify_move(
+                loss=loss, played_best=played_best, in_book=in_book and loss < 5 and not missed_mate,
+                brilliant=confirmed and offer >= 2 and (played_best or loss <= 0.5) and
+                cl.is_brilliant(loss=loss, sacrifice=offer, win_before=win_before, win_after=win_after, gap=gap),
+                great=confirmed and played_best and only_move,
+                prev_opponent_label=previous_label, win_after=win_after,
+                win_best=win_before, missed_mate=missed_mate,
+            )
+            previous_label = label
+            counts[color][label] += 1
+            result_moves.append({
+                "ply": i, "number": number, "color": color, "san": san, "uci": move.uci(),
+                "fen": board.fen(), "label": label, "loss": round(loss, 1),
+                "captured": {side: pieces.copy() for side, pieces in captured.items()},
+                "best_uci": None if played_best else best_move.uci(),
+                "best_san": None if played_best else best_san,
+                "best_line": [] if played_best else variation["moves"],
+                "variants": [{**line.variants[0], "eval_text": line.text, "depth": line.depth}
+                             for line in lines[:multipv]],
+                "opening": opening if in_book else None,
+                "missed_mate": missed_mate, "only_move": confirmed and only_move,
+                "forced_move": forced, "exercise_moves": exercise_moves,
+                "patterns": played_patterns, "best_patterns": best_patterns,
+                "sacrifice": offer if label == cl.BRILLIANT else 0,
+                "played_line": played.variants[0]["moves"],
+            })
+            if progress:
+                progress(i, len(moves) + 1)
+        evaluations.append(_evaluate(engine, board, depth, 1, cancel)[0])
+    if progress:
+        progress(len(moves) + 1, len(moves) + 1)
 
-    for i, lance in enumerate(played):
-        before, after = evals[i], evals[i + 1]
-        color = lance["color"]
-        sign = 1 if color == "white" else -1  # vira para o ponto de vista de quem jogou
-
-        win_before = cl.win_percent(sign * before.cp)
-        win_after = cl.win_percent(sign * after.cp)
-        loss = max(0.0, win_before - win_after)
-        played_best = lance["uci"] == before.best_uci
-
-        win_second = None
-        if before.second_cp is not None:
-            win_second = cl.win_percent(sign * before.second_cp)
-        gap = (win_before - win_second) if win_second is not None else 0.0
-
-        label = cl.classify_move(
-            loss=loss,
-            played_best=played_best,
-            in_book=lance["book"],
-            brilliant=cl.is_brilliant(
-                loss=loss, sacrifice=lance["sacrifice"],
-                win_before=win_before, win_after=win_after, gap=gap,
-            ) and not lance["book"],
-            great=cl.is_great(
-                played_best=played_best, win_best=win_before, win_second=win_second,
-            ),
-            prev_opponent_label=last_label["black" if color == "white" else "white"],
-            win_after=win_after,
-        )
-        last_label[color] = label
-        counts[color][label] += 1
-
-        result_moves.append({
-            "ply": i + 1,
-            "number": lance["number"],
-            "color": color,
-            "san": lance["san"],
-            "uci": lance["uci"],
-            "fen": lance["fen"],
-            "eval_text": after.text,
-            "white_win_pct": round(after.white_win_pct, 1),
-            "label": label,
-            "loss": round(loss, 1),
-            # só sugerimos outra jogada quando não foi a que a engine preferia
-            "best_uci": None if played_best else before.best_uci,
-            "best_san": None if played_best else before.best_san,
-            "best_line": [] if played_best else before.pv_san,
-            "opening": lance["opening"],
-        })
-
-    accuracy = cl.game_accuracy([e.white_win_pct for e in evals], first_color)
-    summary = {c: {"accuracy": accuracy[c], "counts": counts[c]} for c in ("white", "black")}
-
-    headers = {k: game.headers[k] for k in HEADER_KEYS if k in game.headers}
-    opening = next((m["opening"] for m in reversed(result_moves) if m["opening"]), None)
-    opening = opening or opening_from_headers(dict(game.headers))
-
-    warnings = []
-    if game.errors:
-        warnings.append("O PGN tem um lance inválido; analisei só até onde ele era válido.")
-
+    for row, after in zip(result_moves, evaluations[1:]):
+        row.update(eval_text=after.text, white_win_pct=round(after.white_win_pct, 1))
+    accuracy = cl.game_accuracy([ev.white_win_pct for ev in evaluations], first_color, losses=losses)
+    headers = {key: game.headers[key] for key in HEADER_KEYS if key in game.headers}
+    opening = next((row["opening"] for row in reversed(result_moves) if row["opening"]), None)
     return {
-        "headers": headers,
-        "opening": opening,
-        "start_fen": start_fen,
-        "start_eval": {
-            "eval_text": evals[0].text,
-            "white_win_pct": round(evals[0].white_win_pct, 1),
+        "headers": headers, "opening": opening or opening_from_headers(dict(game.headers)),
+        "start_fen": start_fen, "start_eval": {
+            "eval_text": evaluations[0].text, "white_win_pct": round(evaluations[0].white_win_pct, 1),
         },
-        "moves": result_moves,
-        "summary": summary,
-        "warnings": warnings,
+        "moves": result_moves, "warnings": [],
+        "summary": {c: {"accuracy": accuracy[c], "counts": counts[c]} for c in counts},
     }

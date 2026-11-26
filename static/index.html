@@ -3,12 +3,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Analisador de Xadrez</title>
-  <link rel="stylesheet" href="style.css?v=3">
+  <title>StockTrain</title>
+  <link rel="stylesheet" href="style.css?v=5">
 </head>
 <body>
   <header class="topbar">
-    <div class="brand"><span class="brand-icon" aria-hidden="true">♞</span> Analisador de Xadrez</div>
+    <div class="brand"><span class="brand-icon" aria-hidden="true">♞</span> StockTrain</div>
     <button id="new-analysis" class="btn ghost" type="button" hidden>Nova análise</button>
   </header>
 
@@ -26,6 +26,11 @@
             <option value="18">18 · profundo (lento)</option>
           </select>
         </label>
+        <label class="field">Variantes
+          <select id="multipv"><option>1</option><option selected>2</option><option>3</option><option>4</option><option>5</option></select>
+        </label>
+        <label class="toggle"><input id="adaptive" type="checkbox" checked> Profundidade adaptativa</label>
+        <button id="cancel" class="btn ghost" type="button" hidden>Cancelar</button>
         <button id="analyze" class="btn primary" type="button">Analisar partida</button>
         <button id="example" class="btn ghost" type="button">Usar partida de exemplo</button>
       </div>
@@ -33,6 +38,25 @@
       <p id="status" role="status"></p>
     </section>
 
+    <section id="library" class="card">
+      <h2>Partidas recentes</h2>
+      <form id="import-form" class="row">
+        <label class="field">Plataforma <select id="source"><option value="chesscom">Chess.com</option><option value="lichess">Lichess</option></select></label>
+        <label class="field">Usuário <input id="username" required maxlength="32" autocomplete="off"></label>
+        <button class="btn ghost">Buscar partidas</button>
+      </form>
+      <p id="import-status" role="status"></p>
+      <ul id="import-games" class="result-list"></ul>
+      <h2>Histórico local</h2>
+      <ul id="history" class="result-list"></ul>
+      <button id="older" class="btn ghost" type="button" hidden>Ver mais</button>
+      <h2>Evolução do jogador</h2>
+      <form id="dashboard-form" class="row">
+        <label class="field">Nome no PGN <input id="player" required maxlength="200"></label>
+        <button class="btn ghost">Ver desempenho</button>
+      </form>
+      <div id="dashboard" aria-live="polite"></div>
+    </section>
     <!-- Visualização da análise -->
     <section id="viewer" hidden>
       <div class="board-col">
@@ -44,7 +68,7 @@
             <span id="evalbar-label"></span>
           </div>
           <div id="board-container">
-            <div id="board" role="img" aria-label="Tabuleiro de xadrez"></div>
+            <div id="board" role="group" aria-label="Tabuleiro de xadrez"></div>
             <svg id="arrows" viewBox="0 0 8 8" aria-hidden="true"></svg>
           </div>
         </div>
@@ -59,24 +83,35 @@
           <button id="last" class="btn icon" type="button" title="Fim (End)">⏭</button>
           <button id="flip" class="btn icon" type="button" title="Girar tabuleiro (F)">⇅</button>
         </div>
+        <div class="row">
+          <button id="return-line" class="btn ghost" type="button" hidden>Voltar à partida</button>
+          <button id="exercise" class="btn ghost" type="button" hidden>Refazer lance</button>
+        </div>
+        <label id="promotion-picker" class="field" hidden>Promoção
+          <select id="promotion"><option value="">Escolha</option><option value="q">Dama</option><option value="r">Torre</option><option value="b">Bispo</option><option value="n">Cavalo</option></select>
+        </label>
+        <p id="board-status" role="status"></p>
         <label class="toggle"><input id="show-arrow" type="checkbox" checked> Mostrar seta do melhor lance</label>
       </div>
 
       <aside class="side">
         <div id="report" class="card"></div>
         <div id="coach" class="card"></div>
+        <div id="variants" class="card"></div>
         <div class="card graph-card">
           <h3>Avaliação ao longo da partida</h3>
           <svg id="graph" viewBox="0 0 600 110" role="img" aria-label="Gráfico de avaliação"></svg>
         </div>
         <div class="card">
           <h3>Lances</h3>
+          <label class="field">Classificação <select id="move-filter"><option value="">Todas</option></select></label>
           <ol id="moves"></ol>
         </div>
       </aside>
     </section>
   </main>
 
-  <script src="app.js?v=3"></script>
+  <script src="app.js?v=5"></script>
+  <script src="workspace.js?v=2"></script>
 </body>
 </html>
