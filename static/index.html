@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Analisador de Xadrez</title>
+  <link rel="stylesheet" href="style.css?v=3">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="brand-icon" aria-hidden="true">♞</span> Analisador de Xadrez</div>
+    <button id="new-analysis" class="btn ghost" type="button" hidden>Nova análise</button>
+  </header>
+
+  <main>
+    <!-- Entrada do PGN -->
+    <section id="input-panel" class="card">
+      <h2>Cole o PGN da partida</h2>
+      <textarea id="pgn" rows="8" spellcheck="false"
+                placeholder="1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 ..."></textarea>
+      <div class="row">
+        <label class="field">Profundidade
+          <select id="depth">
+            <option value="10">10 · rápido</option>
+            <option value="14" selected>14 · equilibrado</option>
+            <option value="18">18 · profundo (lento)</option>
+          </select>
+        </label>
+        <button id="analyze" class="btn primary" type="button">Analisar partida</button>
+        <button id="example" class="btn ghost" type="button">Usar partida de exemplo</button>
+      </div>
+      <div id="progress" class="progress" hidden><div id="progress-bar"></div></div>
+      <p id="status" role="status"></p>
+    </section>
+
+    <!-- Visualização da análise -->
+    <section id="viewer" hidden>
+      <div class="board-col">
+        <div id="player-top" class="player-bar"></div>
+
+        <div class="board-wrap">
+          <div id="evalbar" aria-label="Barra de avaliação">
+            <div id="evalbar-white"></div>
+            <span id="evalbar-label"></span>
+          </div>
+          <div id="board-container">
+            <div id="board" role="img" aria-label="Tabuleiro de xadrez"></div>
+            <svg id="arrows" viewBox="0 0 8 8" aria-hidden="true"></svg>
+          </div>
+        </div>
+
+        <div id="player-bottom" class="player-bar"></div>
+
+        <div class="controls">
+          <button id="first" class="btn icon" type="button" title="Início (Home)">⏮</button>
+          <button id="prev" class="btn icon" type="button" title="Lance anterior (←)">◀</button>
+          <button id="play" class="btn icon wide" type="button" title="Reproduzir (espaço)">▶ Reproduzir</button>
+          <button id="next" class="btn icon" type="button" title="Próximo lance (→)">▶</button>
+          <button id="last" class="btn icon" type="button" title="Fim (End)">⏭</button>
+          <button id="flip" class="btn icon" type="button" title="Girar tabuleiro (F)">⇅</button>
+        </div>
+        <label class="toggle"><input id="show-arrow" type="checkbox" checked> Mostrar seta do melhor lance</label>
+      </div>
+
+      <aside class="side">
+        <div id="report" class="card"></div>
+        <div id="coach" class="card"></div>
+        <div class="card graph-card">
+          <h3>Avaliação ao longo da partida</h3>
+          <svg id="graph" viewBox="0 0 600 110" role="img" aria-label="Gráfico de avaliação"></svg>
+        </div>
+        <div class="card">
+          <h3>Lances</h3>
+          <ol id="moves"></ol>
+        </div>
+      </aside>
+    </section>
+  </main>
+
+  <script src="app.js?v=3"></script>
+</body>
+</html>
